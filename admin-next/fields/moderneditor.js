@@ -140,43 +140,129 @@ function parseTimeParam(val) {
   return seconds;
 }
 
+function decodeHtmlEntitiesInUrl(url) {
+  if (!url || typeof url !== 'string') return url;
+  return url.replace(/&amp;/gi, '&');
+}
+
+function isValidLangCode(val) {
+  return typeof val === 'string' && /^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})*$/.test(val.trim());
+}
+
 function parseYoutubeUrl(url) {
   if (!url || typeof url !== 'string') return null;
-  const u = url.trim();
+  let u = decodeHtmlEntitiesInUrl(url.trim());
+  if (!u) return null;
+
+  // Handle YouTube attribution_link wrapper (?u=%2Fwatch%3Fv%3D...)
+  if (/youtube\.com\/attribution_link/i.test(u)) {
+    try {
+      const attrParsed = new URL(u.startsWith('//') ? 'https:' + u : u);
+      const innerU = attrParsed.searchParams.get('u');
+      if (innerU) {
+        u = 'https://www.youtube.com' + (innerU.startsWith('/') ? innerU : '/' + innerU);
+      }
+    } catch (e) { /* ignore */ }
+  }
+
   let videoId = '';
+  let useNoCookie = false;
+
   const shortMatch = u.match(/(?:https?:)?\/\/(?:www\.)?youtu\.be\/([a-zA-Z0-9_-]{11})/i);
   if (shortMatch) {
     videoId = shortMatch[1];
   } else {
-    const vMatch = u.match(/(?:https?:)?\/\/(?:www\.|m\.)?youtube(?:-nocookie)?\.com\/.*[?&]v=([a-zA-Z0-9_-]{11})/i);
+    const vMatch = u.match(/(?:https?:)?\/\/(?:[a-z0-9-]+\.)?youtube(-nocookie)?\.com\/.*[?&]v=([a-zA-Z0-9_-]{11})/i);
     if (vMatch) {
-      videoId = vMatch[1];
+      useNoCookie = Boolean(vMatch[1]);
+      videoId = vMatch[2];
     } else {
-      const embedMatch = u.match(/(?:https?:)?\/\/(?:www\.|m\.)?youtube(?:-nocookie)?\.com\/(?:embed|v|shorts|live)\/([a-zA-Z0-9_-]{11})/i);
+      const embedMatch = u.match(/(?:https?:)?\/\/(?:[a-z0-9-]+\.)?youtube(-nocookie)?\.com\/(?:embed|v|shorts|live)\/([a-zA-Z0-9_-]{11})/i);
       if (embedMatch) {
-        videoId = embedMatch[1];
+        useNoCookie = Boolean(embedMatch[1]);
+        videoId = embedMatch[2];
       }
     }
   }
   if (!videoId) return null;
 
-  let timeSeconds = 0;
-  const tMatch = u.match(/[?&#](?:t|start)=([a-zA-Z0-9]+)/i);
-  if (tMatch) {
-    timeSeconds = parseTimeParam(tMatch[1]);
+  let parsed = null;
+  try {
+    parsed = new URL(u.startsWith('//') ? 'https:' + u : u);
+  } catch (e) {
+    parsed = null;
   }
 
-  let embedUrl = 'https://www.youtube.com/embed/' + videoId;
-  const params = [];
+  let timeSeconds = 0;
+  if (parsed) {
+    const tVal = parsed.searchParams.get('t') || parsed.searchParams.get('start');
+    if (tVal) {
+      timeSeconds = parseTimeParam(tVal);
+    }
+    if (!timeSeconds && parsed.hash) {
+      const hMatch = parsed.hash.match(/(?:^|[#&])(?:t|start)=([a-zA-Z0-9]+)/i);
+      if (hMatch) {
+        timeSeconds = parseTimeParam(hMatch[1]);
+      }
+    }
+  } else {
+    const tMatch = u.match(/[?&#](?:t|start)=([a-zA-Z0-9]+)/i);
+    if (tMatch) {
+      timeSeconds = parseTimeParam(tMatch[1]);
+    }
+  }
+
+  const embedHost = useNoCookie ? 'www.youtube-nocookie.com' : 'www.youtube.com';
+  let embedUrl = 'https://' + embedHost + '/embed/' + videoId;
+  const outParams = new URLSearchParams();
+
   if (timeSeconds > 0) {
-    params.push('start=' + timeSeconds);
+    outParams.set('start', String(timeSeconds));
   }
-  const listMatch = u.match(/[?&#]list=([a-zA-Z0-9_-]+)/i);
-  if (listMatch) {
-    params.push('list=' + listMatch[1]);
+
+  if (parsed) {
+    // Preserve playlist, language/translation, and standard embed parameters
+    const preservedKeys = [
+      'list', 'index', 'hl', 'cc_lang_pref', 'cc_load_policy',
+      'persist_hl', 'gl', 'tl', 'tlang', 'lang',
+      'autoplay', 'mute', 'loop', 'rel', 'controls', 'modestbranding', 'playsinline'
+    ];
+    for (const key of preservedKeys) {
+      const val = parsed.searchParams.get(key);
+      if (val !== null && val !== '') {
+        outParams.set(key, val);
+      }
+    }
+
+    // If a translation/language link uses tl, tlang, or lang without explicit
+    // hl / cc_lang_pref, map it so the YouTube embed player applies the language.
+    const explicitLang = parsed.searchParams.get('tlang') || parsed.searchParams.get('tl') || parsed.searchParams.get('lang');
+    if (explicitLang && isValidLangCode(explicitLang)) {
+      const cleanLang = explicitLang.trim();
+      if (!outParams.has('hl')) {
+        outParams.set('hl', cleanLang);
+      }
+      if (!outParams.has('cc_lang_pref')) {
+        outParams.set('cc_lang_pref', cleanLang);
+      }
+      if (!outParams.has('cc_load_policy')) {
+        outParams.set('cc_load_policy', '1');
+      }
+    }
+  } else {
+    const listMatch = u.match(/[?&#]list=([a-zA-Z0-9_-]+)/i);
+    if (listMatch) {
+      outParams.set('list', listMatch[1]);
+    }
+    const hlMatch = u.match(/[?&#]hl=([a-zA-Z0-9_-]+)/i);
+    if (hlMatch && isValidLangCode(hlMatch[1])) {
+      outParams.set('hl', hlMatch[1]);
+    }
   }
-  if (params.length > 0) {
-    embedUrl += '?' + params.join('&');
+
+  const qs = outParams.toString();
+  if (qs) {
+    embedUrl += '?' + qs;
   }
 
   return {
@@ -188,7 +274,7 @@ function parseYoutubeUrl(url) {
 
 function parseVimeoUrl(url) {
   if (!url || typeof url !== 'string') return null;
-  const u = url.trim();
+  const u = decodeHtmlEntitiesInUrl(url.trim());
   const m = u.match(/(?:https?:)?\/\/(?:www\.)?vimeo\.com\/(?:video\/)?([0-9]+)/i);
   if (!m) return null;
   const videoId = m[1];
@@ -208,21 +294,40 @@ function normalizeYoutubeIframeHtml(html) {
     return html;
   }
   return html.replace(/(<iframe\s+[^>]*?src=["'])([^"']+)(["'][^>]*?>)/gi, (match, prefix, src, suffix) => {
-    if (!/(?:youtube(?:-nocookie)?\.com\/embed\/|youtu\.be\/)/i.test(src)) {
+    const hadAmp = src.includes('&amp;');
+    const decodedSrc = decodeHtmlEntitiesInUrl(src);
+    if (!/(?:[a-z0-9-]+\.)?youtube(?:-nocookie)?\.com\/(?:embed|v|shorts|live|watch)|(?:www\.)?youtu\.be\//i.test(decodedSrc)) {
       return match;
     }
-    const tMatch = src.match(/[?&#](?:t|start)=([a-zA-Z0-9]+)/i);
-    if (tMatch) {
-      const seconds = parseTimeParam(tMatch[1]);
-      if (seconds > 0) {
-        let cleaned = src.replace(/([?&])(?:t|start)=[a-zA-Z0-9]+(&?)/i, '$1');
-        cleaned = cleaned.replace(/[?&]$/, '');
-        cleaned = cleaned.replace(/\?&|&&/, '&');
-        const delim = cleaned.includes('?') ? '&' : '?';
-        return prefix + cleaned + delim + 'start=' + seconds + suffix;
-      }
+
+    const ytInfo = parseYoutubeUrl(decodedSrc);
+    if (!ytInfo) {
+      return match;
     }
-    return match;
+
+    try {
+      const origUrl = new URL(decodedSrc.startsWith('//') ? 'https:' + decodedSrc : decodedSrc);
+      const normUrl = new URL(ytInfo.embedUrl);
+      // Keep any extra custom params already on an embed URL (except t/v which are normalized)
+      if (/\/embed\//i.test(origUrl.pathname)) {
+        origUrl.searchParams.forEach((val, key) => {
+          if (key.toLowerCase() !== 't' && key.toLowerCase() !== 'v' && !normUrl.searchParams.has(key)) {
+            normUrl.searchParams.set(key, val);
+          }
+        });
+      }
+      let finalSrc = normUrl.toString();
+      if (hadAmp) {
+        finalSrc = finalSrc.replace(/&/g, '&amp;');
+      }
+      return prefix + finalSrc + suffix;
+    } catch (e) {
+      let finalSrc = ytInfo.embedUrl;
+      if (hadAmp) {
+        finalSrc = finalSrc.replace(/&/g, '&amp;');
+      }
+      return prefix + finalSrc + suffix;
+    }
   });
 }
 
@@ -286,10 +391,29 @@ function mdToHtml(md) {
   // Fix: clean up runaway backslash accumulation before markdown formatting markers (e.g. \\* -> *, \\_ -> _)
   let processed = md.replace(/\\+(\*|_)/g, '$1');
 
-  // Inside HTML blocks (where marked does not parse markdown syntax), convert **bold** and *italic*
-  // into native HTML <strong> and <em> tags so they render visually as real formatting in TinyMCE
-  // instead of literal asterisks, preventing re-escaping loops on save.
-  processed = processed.replace(/(<[a-z][a-z0-9]*(?:\s+[^>]*?)?>)([\s\S]*?)(<\/[a-z][a-z0-9]*>)/gi, (match, openTag, inner, closeTag) => {
+  // Inside HTML blocks (where marked does not parse markdown syntax), convert **bold**, *italic*,
+  // ![alt](src), and [text](url) into native HTML tags so they render visually in TinyMCE
+  // instead of literal markdown syntax (e.g. inside aligned <p style="text-align: center;"> blocks).
+  processed = processed.replace(/<([a-z][a-z0-9]*)(?:\s+[^>]*?)?>([\s\S]*?)<\/\1>/gi, (match, tagName, inner) => {
+    const tagLower = tagName.toLowerCase();
+    if (tagLower === 'code' || tagLower === 'pre' || tagLower === 'script' || tagLower === 'style') {
+      return match;
+    }
+    const openEnd = match.indexOf('>') + 1;
+    const openTag = match.slice(0, openEnd);
+    const closeTag = '</' + tagName + '>';
+    if (inner.includes('![') || inner.includes('](')) {
+      inner = inner.replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+"([^"]*)")?\)/g, (m, alt, src, title) => {
+        const altAttr = alt ? ` alt="${alt.replace(/"/g, '&quot;')}"` : '';
+        const titleAttr = title ? ` title="${title.replace(/"/g, '&quot;')}"` : '';
+        return `<img src="${src.replace(/"/g, '&quot;')}"${altAttr}${titleAttr} />`;
+      });
+      inner = inner.replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+"([^"]*)")?\)/g, (m, text, href, title) => {
+        const cleanHref = normalizeLinkUrl(href).replace(/"/g, '&quot;');
+        const titleAttr = title ? ` title="${title.replace(/"/g, '&quot;')}"` : '';
+        return `<a href="${cleanHref}"${titleAttr}>${text}</a>`;
+      });
+    }
     if (inner.includes('*') || inner.includes('_')) {
       inner = inner
         .replace(/\*\*([^*\n]+?)\*\*/g, '<strong>$1</strong>')
@@ -361,19 +485,47 @@ function cleanAsterisksInHtml(html) {
   return cleaned;
 }
 
+function hasHtmlContainerAttrs(el) {
+  return Boolean(el && el.getAttribute && (el.getAttribute('style') || el.getAttribute('class') || el.getAttribute('id')));
+}
+
+function listNeedsHtmlOutput(listEl) {
+  if (!listEl) return false;
+  if (hasHtmlContainerAttrs(listEl)) return true;
+  if (listEl.querySelector) {
+    const styledChildren = listEl.querySelectorAll('li[style], li[class], li[id], ul[style], ul[class], ul[id], ol[style], ol[class], ol[id]');
+    if (styledChildren.length > 0) return true;
+  }
+  return false;
+}
+
+function serializeHtmlAttrs(node) {
+  let htmlAttr = '';
+  if (node && node.attributes) {
+    for (const attr of node.attributes) {
+      htmlAttr += ' ' + attr.name + '="' + String(attr.value).replace(/"/g, '&quot;') + '"';
+    }
+  }
+  return htmlAttr;
+}
+
 function isInsideHtmlContainer(node) {
   let curr = node ? node.parentNode : null;
   const htmlBlockNames = new Set([
     'DIV', 'SPAN', 'TABLE', 'THEAD', 'TBODY', 'TFOOT', 'TR', 'TD', 'TH', 'FONT',
     'SECTION', 'ARTICLE', 'MAIN', 'ASIDE', 'HEADER', 'FOOTER', 'FIGURE', 'FIGCAPTION',
-    'DETAILS', 'SUMMARY', 'NAV', 'FORM', 'FIELDSET', 'BLOCKQUOTE', 'IFRAME', 'VIDEO', 'AUDIO'
+    'DETAILS', 'SUMMARY', 'NAV', 'FORM', 'FIELDSET', 'IFRAME', 'VIDEO', 'AUDIO'
   ]);
+  const styledContainerNames = new Set(['P', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'LI', 'BLOCKQUOTE']);
   while (curr && curr.nodeName !== 'BODY' && curr.nodeName !== '#document' && curr.nodeName !== 'HTML') {
     const name = curr.nodeName;
     if (htmlBlockNames.has(name)) {
       return true;
     }
-    if (name === 'P' && (curr.getAttribute('style') || curr.getAttribute('class') || curr.getAttribute('id'))) {
+    if (styledContainerNames.has(name) && hasHtmlContainerAttrs(curr)) {
+      return true;
+    }
+    if ((name === 'UL' || name === 'OL') && listNeedsHtmlOutput(curr)) {
       return true;
     }
     curr = curr.parentNode;
@@ -477,23 +629,11 @@ function htmlToMd(html) {
 
   turndownService.addRule('gravSpans', {
     filter: function (node) {
-      return node.nodeName === 'SPAN' && (
-        node.getAttribute('style') ||
-        node.getAttribute('class') ||
-        node.getAttribute('id') ||
-        node.getAttribute('title') ||
-        node.getAttribute('dir')
-      );
+      return node.nodeName === 'SPAN' && hasHtmlContainerAttrs(node) || (node.nodeName === 'SPAN' && (node.getAttribute('title') || node.getAttribute('dir')));
     },
     replacement: function (content, node) {
       if (!content && !node.textContent) return '';
-      let htmlAttr = '';
-      if (node.attributes) {
-        for (const attr of node.attributes) {
-          htmlAttr += ' ' + attr.name + '="' + attr.value + '"';
-        }
-      }
-      return '<span' + htmlAttr + '>' + content + '</span>';
+      return '<span' + serializeHtmlAttrs(node) + '>' + content + '</span>';
     }
   });
 
@@ -509,13 +649,7 @@ function htmlToMd(html) {
     },
     replacement: function (content, node) {
       if (!content && !node.textContent) return '';
-      let htmlAttr = '';
-      if (node.attributes) {
-        for (const attr of node.attributes) {
-          htmlAttr += ' ' + attr.name + '="' + attr.value + '"';
-        }
-      }
-      return '<font' + htmlAttr + '>' + content + '</font>';
+      return '<font' + serializeHtmlAttrs(node) + '>' + content + '</font>';
     }
   });
 
@@ -523,17 +657,10 @@ function htmlToMd(html) {
     filter: ['h1', 'h2', 'h3', 'h4', 'h5', 'h6'],
     replacement: function (content, node) {
       const hLevel = Number(node.nodeName.charAt(1));
-      const hasExtraAttrs = node.getAttribute('style') || node.getAttribute('class') || node.getAttribute('id');
-      if (!hasExtraAttrs) {
+      if (!hasHtmlContainerAttrs(node)) {
         return '\n\n' + '#'.repeat(hLevel) + ' ' + content + '\n\n';
       }
-      let htmlAttr = '';
-      if (node.attributes) {
-        for (const attr of node.attributes) {
-          htmlAttr += ' ' + attr.name + '="' + attr.value + '"';
-        }
-      }
-      return '\n\n<h' + hLevel + htmlAttr + '>' + content + '</h' + hLevel + '>\n\n';
+      return '\n\n<h' + hLevel + serializeHtmlAttrs(node) + '>' + content + '</h' + hLevel + '>\n\n';
     }
   });
 
@@ -549,42 +676,64 @@ function htmlToMd(html) {
 
   turndownService.addRule('gravParagraphs', {
     filter: function (node) {
-      return node.nodeName === 'P' && (
-        node.getAttribute('style') ||
-        node.getAttribute('class') ||
-        node.getAttribute('id')
-      );
+      return node.nodeName === 'P' && hasHtmlContainerAttrs(node);
     },
     replacement: function (content, node) {
-      let htmlAttr = '';
-      if (node.attributes) {
-        for (const attr of node.attributes) {
-          htmlAttr += ' ' + attr.name + '="' + attr.value + '"';
-        }
-      }
       const trimmed = content.trim();
       const inner = trimmed ? content : '&nbsp;';
-      return '\n\n<p' + htmlAttr + '>' + inner + '</p>\n\n';
+      return '\n\n<p' + serializeHtmlAttrs(node) + '>' + inner + '</p>\n\n';
     }
   });
 
   turndownService.addRule('gravDivs', {
     filter: function (node) {
-      return node.nodeName === 'DIV' && (
-        node.getAttribute('style') ||
-        node.getAttribute('class') ||
-        node.getAttribute('id')
-      );
+      return node.nodeName === 'DIV' && hasHtmlContainerAttrs(node);
     },
     replacement: function (content, node) {
       if (!content.trim()) return '';
-      let htmlAttr = '';
-      if (node.attributes) {
-        for (const attr of node.attributes) {
-          htmlAttr += ' ' + attr.name + '="' + attr.value + '"';
-        }
-      }
-      return '\n\n<div' + htmlAttr + '>\n' + content + '\n</div>\n\n';
+      return '\n\n<div' + serializeHtmlAttrs(node) + '>\n' + content + '\n</div>\n\n';
+    }
+  });
+
+  turndownService.addRule('gravFigures', {
+    filter: ['figure', 'figcaption'],
+    replacement: function (content, node) {
+      const tag = node.nodeName.toLowerCase();
+      return (tag === 'figure' ? '\n\n' : '') + '<' + tag + serializeHtmlAttrs(node) + '>' + content + '</' + tag + '>' + (tag === 'figure' ? '\n\n' : '');
+    }
+  });
+
+  turndownService.addRule('gravBlockquotes', {
+    filter: function (node) {
+      if (node.nodeName !== 'BLOCKQUOTE') return false;
+      const isAlert = node.classList.contains('markdown-alert') ||
+        /^\s*\[\!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]/i.test(node.textContent || '');
+      return !isAlert && hasHtmlContainerAttrs(node);
+    },
+    replacement: function (content, node) {
+      return '\n\n<blockquote' + serializeHtmlAttrs(node) + '>' + content + '</blockquote>\n\n';
+    }
+  });
+
+  turndownService.addRule('gravLists', {
+    filter: function (node) {
+      return (node.nodeName === 'UL' || node.nodeName === 'OL') && listNeedsHtmlOutput(node);
+    },
+    replacement: function (content, node) {
+      const tag = node.nodeName.toLowerCase();
+      return '\n\n<' + tag + serializeHtmlAttrs(node) + '>\n' + content + '\n</' + tag + '>\n\n';
+    }
+  });
+
+  turndownService.addRule('gravListItems', {
+    filter: function (node) {
+      if (node.nodeName !== 'LI') return false;
+      if (hasHtmlContainerAttrs(node)) return true;
+      const parentList = node.parentNode;
+      return Boolean(parentList && (parentList.nodeName === 'UL' || parentList.nodeName === 'OL') && listNeedsHtmlOutput(parentList));
+    },
+    replacement: function (content, node) {
+      return '<li' + serializeHtmlAttrs(node) + '>' + content.trim() + '</li>\n';
     }
   });
 
@@ -592,13 +741,7 @@ function htmlToMd(html) {
     filter: ['u', 'mark', 'sub', 'sup', 'small', 'ins', 'abbr', 'kbd', 'cite'],
     replacement: function (content, node) {
       const tag = node.nodeName.toLowerCase();
-      let htmlAttr = '';
-      if (node.attributes) {
-        for (const attr of node.attributes) {
-          htmlAttr += ' ' + attr.name + '="' + attr.value + '"';
-        }
-      }
-      return '<' + tag + htmlAttr + '>' + content + '</' + tag + '>';
+      return '<' + tag + serializeHtmlAttrs(node) + '>' + content + '</' + tag + '>';
     }
   });
 
@@ -607,13 +750,7 @@ function htmlToMd(html) {
     replacement: function (content, node) {
       if (!content.trim()) return '';
       if (isInsideHtmlContainer(node)) {
-        let htmlAttr = '';
-        if (node.attributes) {
-          for (const attr of node.attributes) {
-            htmlAttr += ' ' + attr.name + '="' + attr.value + '"';
-          }
-        }
-        return '<strong' + htmlAttr + '>' + content + '</strong>';
+        return '<strong' + serializeHtmlAttrs(node) + '>' + content + '</strong>';
       }
       return '**' + content + '**';
     }
@@ -624,13 +761,7 @@ function htmlToMd(html) {
     replacement: function (content, node) {
       if (!content.trim()) return '';
       if (isInsideHtmlContainer(node)) {
-        let htmlAttr = '';
-        if (node.attributes) {
-          for (const attr of node.attributes) {
-            htmlAttr += ' ' + attr.name + '="' + attr.value + '"';
-          }
-        }
-        return '<em' + htmlAttr + '>' + content + '</em>';
+        return '<em' + serializeHtmlAttrs(node) + '>' + content + '</em>';
       }
       return '_' + content + '_';
     }
@@ -651,19 +782,20 @@ function htmlToMd(html) {
       const download = node.getAttribute('download');
       const style = node.getAttribute('style');
 
-      const hasExtraAttrs = target || rel || className || id || download || style;
+      const hasExtraAttrs = target || rel || className || id || download || style || isInsideHtmlContainer(node);
       if (!hasExtraAttrs) {
         return '[' + content + '](' + href + (title ? ' "' + title + '"' : '') + ')';
       }
 
-      let htmlAttr = ' href="' + href + '"';
-      if (title) htmlAttr += ' title="' + title + '"';
-      if (target) htmlAttr += ' target="' + target + '"';
-      if (rel) htmlAttr += ' rel="' + rel + '"';
-      if (className) htmlAttr += ' class="' + className + '"';
-      if (id) htmlAttr += ' id="' + id + '"';
-      if (download) htmlAttr += ' download="' + download + '"';
-      if (style) htmlAttr += ' style="' + style + '"';
+      const escAttr = (v) => String(v).replace(/"/g, '&quot;');
+      let htmlAttr = ' href="' + escAttr(href) + '"';
+      if (title) htmlAttr += ' title="' + escAttr(title) + '"';
+      if (target) htmlAttr += ' target="' + escAttr(target) + '"';
+      if (rel) htmlAttr += ' rel="' + escAttr(rel) + '"';
+      if (className) htmlAttr += ' class="' + escAttr(className) + '"';
+      if (id) htmlAttr += ' id="' + escAttr(id) + '"';
+      if (download) htmlAttr += ' download="' + escAttr(download) + '"';
+      if (style) htmlAttr += ' style="' + escAttr(style) + '"';
 
       return '<a' + htmlAttr + '>' + content + '</a>';
     }
@@ -675,7 +807,7 @@ function htmlToMd(html) {
     },
     replacement: function (content, node) {
       const id = node.getAttribute('id') || node.getAttribute('name');
-      return '<a id="' + id + '">' + content + '</a>';
+      return '<a id="' + String(id).replace(/"/g, '&quot;') + '">' + content + '</a>';
     }
   });
 
@@ -693,19 +825,20 @@ function htmlToMd(html) {
       const id = node.getAttribute('id');
       const style = node.getAttribute('style');
 
-      const hasExtraAttrs = width || height || className || id || style;
+      const hasExtraAttrs = width || height || className || id || style || isInsideHtmlContainer(node);
       if (!hasExtraAttrs) {
         return '![' + alt + '](' + src + (title ? ' "' + title + '"' : '') + ')';
       }
 
-      let htmlAttr = ' src="' + src + '"';
-      if (alt) htmlAttr += ' alt="' + alt + '"';
-      if (title) htmlAttr += ' title="' + title + '"';
-      if (width) htmlAttr += ' width="' + width + '"';
-      if (height) htmlAttr += ' height="' + height + '"';
-      if (className) htmlAttr += ' class="' + className + '"';
-      if (id) htmlAttr += ' id="' + id + '"';
-      if (style) htmlAttr += ' style="' + style + '"';
+      const escAttr = (v) => String(v).replace(/"/g, '&quot;');
+      let htmlAttr = ' src="' + escAttr(src) + '"';
+      if (alt) htmlAttr += ' alt="' + escAttr(alt) + '"';
+      if (title) htmlAttr += ' title="' + escAttr(title) + '"';
+      if (width) htmlAttr += ' width="' + escAttr(width) + '"';
+      if (height) htmlAttr += ' height="' + escAttr(height) + '"';
+      if (className) htmlAttr += ' class="' + escAttr(className) + '"';
+      if (id) htmlAttr += ' id="' + escAttr(id) + '"';
+      if (style) htmlAttr += ' style="' + escAttr(style) + '"';
 
       return '<img' + htmlAttr + ' />';
     }
@@ -794,8 +927,10 @@ function sanitizePastedHtml(html) {
       if (alignMatch) parts.push(`text-align: ${alignMatch[1].toLowerCase()}`);
       const floatMatch = style.match(/float\s*:\s*(left|right|none)/i);
       if (floatMatch) parts.push(`float: ${floatMatch[1].toLowerCase()}`);
-      const marginMatch = style.match(/margin(?:-[a-z]+)?\s*:\s*[^;]+/i);
-      if (marginMatch) parts.push(marginMatch[0].trim());
+      const marginMatches = style.match(/margin(?:-[a-z]+)?\s*:\s*[^;]+/gi);
+      if (marginMatches) {
+        marginMatches.forEach((m) => parts.push(m.trim()));
+      }
       const displayMatch = style.match(/display\s*:\s*(block|inline|inline-block)/i);
       if (displayMatch) parts.push(`display: ${displayMatch[1].toLowerCase()}`);
       const clearMatch = style.match(/clear\s*:\s*(both|left|right|none)/i);
@@ -1753,17 +1888,34 @@ class TinyMCEField extends HTMLElement {
         img.align-left, img[style*="float: left"], img[style*="float:left"] {
           float: left !important;
           margin: 0 1.25rem 1rem 0 !important;
+          max-width: 100%;
+          height: auto;
+        }
+        img.align-left:not([width]):not([style*="width"]),
+        img[style*="float: left"]:not([width]):not([style*="width"]),
+        img[style*="float:left"]:not([width]):not([style*="width"]) {
           max-width: 50% !important;
         }
         img.align-right, img[style*="float: right"], img[style*="float:right"] {
           float: right !important;
           margin: 0 0 1rem 1.25rem !important;
+          max-width: 100%;
+          height: auto;
+        }
+        img.align-right:not([width]):not([style*="width"]),
+        img[style*="float: right"]:not([width]):not([style*="width"]),
+        img[style*="float:right"]:not([width]):not([style*="width"]) {
           max-width: 50% !important;
         }
-        img.align-center, img[style*="margin: auto"] {
+        img.align-center, img[style*="margin: auto"], img[style*="margin: 1rem auto"], img[style*="margin-left: auto"][style*="margin-right: auto"] {
           display: block !important;
           margin: 1rem auto !important;
           clear: both !important;
+          max-width: 100%;
+          height: auto;
+        }
+        hr {
+          clear: both;
         }
         .mce-preview-object.alignleft, iframe.alignleft {
           float: left !important;
@@ -2005,9 +2157,35 @@ class TinyMCEField extends HTMLElement {
           }
         };
 
-        const applyImgAlignment = (align) => {
+        const getSelectedImg = () => {
           const selected = editor.selection.getNode();
-          const img = (selected && selected.nodeName === 'IMG') ? selected : (selected ? selected.querySelector('img') : null);
+          if (!selected) return null;
+          if (selected.closest && selected.closest('.mce-preview-object')) return null;
+          if (selected.nodeName === 'IMG') return selected;
+          if (selected.nodeName === 'P' && selected.querySelectorAll('img').length === 1) {
+            const textOnly = (selected.textContent || '').replace(/\u00A0/g, '').trim();
+            if (!textOnly) return selected.querySelector('img');
+          }
+          return null;
+        };
+
+        const getImgAlignState = (img) => {
+          if (!img) return 'none';
+          if (img.classList.contains('align-left')) return 'left';
+          if (img.classList.contains('align-right')) return 'right';
+          if (img.classList.contains('align-center')) return 'center';
+          const st = (img.getAttribute('style') || '').toLowerCase();
+          if (/float\s*:\s*left/.test(st)) return 'left';
+          if (/float\s*:\s*right/.test(st)) return 'right';
+          if (/margin(?:-left)?\s*:[^;]*auto/.test(st) && /display\s*:\s*block/.test(st)) return 'center';
+          return 'none';
+        };
+
+        const applyImgAlignment = (align, targetImg = null) => {
+          const img = targetImg || getSelectedImg() || (() => {
+            const sel = editor.selection.getNode();
+            return sel ? sel.querySelector('img') : null;
+          })();
           if (!img) return;
 
           editor.undoManager.transact(() => {
@@ -2017,7 +2195,7 @@ class TinyMCEField extends HTMLElement {
               .replace(/float\s*:\s*(left|right|none)\s*;?/gi, '')
               .replace(/margin(?:-[a-z]+)?\s*:\s*[^;]+;?/gi, '')
               .replace(/display\s*:\s*(block|inline|inline-block)\s*;?/gi, '')
-              .replace(/clear\s*:\s*(both|none)\s*;?/gi, '')
+              .replace(/clear\s*:\s*(both|left|right|none)\s*;?/gi, '')
               .trim();
 
             if (align === 'left') {
@@ -2036,28 +2214,113 @@ class TinyMCEField extends HTMLElement {
                 img.removeAttribute('style');
               }
             }
+
+            // Clear conflicting wrapper <p style="text-align: ..."> when aligning a standalone image
+            const parent = img.parentNode;
+            if (parent && parent.nodeName === 'P') {
+              const otherText = (parent.textContent || '').replace(/\u00A0/g, '').trim();
+              if (!otherText && parent.querySelectorAll('img').length === 1) {
+                const pStyle = parent.getAttribute('style') || '';
+                if (/text-align\s*:/i.test(pStyle)) {
+                  const cleanedPStyle = pStyle.replace(/text-align\s*:\s*[^;]+;?/gi, '').trim();
+                  if (cleanedPStyle) {
+                    parent.setAttribute('style', cleanedPStyle);
+                  } else {
+                    parent.removeAttribute('style');
+                  }
+                }
+              }
+            }
+
             editor.setDirty(true);
             editor.nodeChanged();
             notifyChange();
           });
         };
 
-        editor.ui.registry.addButton('imgalignleft', {
+        // Unify main toolbar alignment buttons (alignleft/aligncenter/alignright/alignjustify)
+        // when an image is selected, so both toolbars and image dialog classes stay in sync.
+        editor.on('BeforeExecCommand', (e) => {
+          if (this._applying || !this._ready) return;
+          const cmd = e.command;
+          if (cmd !== 'JustifyLeft' && cmd !== 'JustifyCenter' && cmd !== 'JustifyRight' && cmd !== 'JustifyNone') {
+            return;
+          }
+          const sel = editor.selection.getNode();
+          if (!sel || sel.nodeName !== 'IMG' || (sel.closest && sel.closest('.mce-preview-object'))) {
+            return;
+          }
+          e.preventDefault();
+          const targetAlign = cmd === 'JustifyLeft' ? 'left'
+            : cmd === 'JustifyCenter' ? 'center'
+            : cmd === 'JustifyRight' ? 'right'
+            : 'none';
+          const currentAlign = getImgAlignState(sel);
+          applyImgAlignment(currentAlign === targetAlign ? 'none' : targetAlign, sel);
+        });
+
+        // Sync inline styles when user changes image class via the Image dialog (image_class_list)
+        editor.on('ExecCommand', (e) => {
+          if (this._applying || !this._ready) return;
+          if (e.command === 'mceUpdateImage' || e.command === 'mceInsertContent') {
+            const body = editor.getBody();
+            if (!body) return;
+            body.querySelectorAll('img.align-left, img.align-right, img.align-center').forEach((img) => {
+              const st = (img.getAttribute('style') || '').toLowerCase();
+              if (img.classList.contains('align-left') && !/float\s*:\s*left/.test(st)) {
+                applyImgAlignment('left', img);
+              } else if (img.classList.contains('align-right') && !/float\s*:\s*right/.test(st)) {
+                applyImgAlignment('right', img);
+              } else if (img.classList.contains('align-center') && !(/display\s*:\s*block/.test(st) && /auto/.test(st))) {
+                applyImgAlignment('center', img);
+              }
+            });
+          }
+        });
+
+        editor.ui.registry.addToggleButton('imgalignleft', {
           icon: 'align-left',
           tooltip: useItalian ? 'Allinea immagine a sinistra (testo a lato)' : 'Align image left (text wrap)',
-          onAction: () => applyImgAlignment('left')
+          onAction: () => {
+            const img = getSelectedImg();
+            applyImgAlignment(getImgAlignState(img) === 'left' ? 'none' : 'left', img);
+          },
+          onSetup: (api) => {
+            const handler = () => api.setActive(getImgAlignState(getSelectedImg()) === 'left');
+            handler();
+            editor.on('NodeChange', handler);
+            return () => editor.off('NodeChange', handler);
+          }
         });
 
-        editor.ui.registry.addButton('imgalignright', {
+        editor.ui.registry.addToggleButton('imgalignright', {
           icon: 'align-right',
           tooltip: useItalian ? 'Allinea immagine a destra (testo a lato)' : 'Align image right (text wrap)',
-          onAction: () => applyImgAlignment('right')
+          onAction: () => {
+            const img = getSelectedImg();
+            applyImgAlignment(getImgAlignState(img) === 'right' ? 'none' : 'right', img);
+          },
+          onSetup: (api) => {
+            const handler = () => api.setActive(getImgAlignState(getSelectedImg()) === 'right');
+            handler();
+            editor.on('NodeChange', handler);
+            return () => editor.off('NodeChange', handler);
+          }
         });
 
-        editor.ui.registry.addButton('imgaligncenter', {
+        editor.ui.registry.addToggleButton('imgaligncenter', {
           icon: 'align-center',
           tooltip: useItalian ? 'Centra immagine (blocco)' : 'Align image center (block)',
-          onAction: () => applyImgAlignment('center')
+          onAction: () => {
+            const img = getSelectedImg();
+            applyImgAlignment(getImgAlignState(img) === 'center' ? 'none' : 'center', img);
+          },
+          onSetup: (api) => {
+            const handler = () => api.setActive(getImgAlignState(getSelectedImg()) === 'center');
+            handler();
+            editor.on('NodeChange', handler);
+            return () => editor.off('NodeChange', handler);
+          }
         });
 
         editor.ui.registry.addButton('imgalignnone', {

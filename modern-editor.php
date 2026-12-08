@@ -72,7 +72,7 @@ class ModernEditorPlugin extends Plugin
         }
 
         $this->enable([
-            'onGetPageBlueprints' => ['onGetPageBlueprints', 0],
+            'onGetPageBlueprints' => ['onGetPageBlueprints', -10],
             'onBlueprintCreated' => ['onBlueprintCreated', 0],
             'onAssetsInitialized' => ['onAssetsInitialized', 0],
             'onPagesInitialized' => ['onPagesInitialized', 0],
@@ -204,7 +204,7 @@ class ModernEditorPlugin extends Plugin
             return;
         }
 
-        $this->generateOverrideBlueprints();
+        $this->generateOverrideBlueprints($types);
 
         // Register the generated folder first (per-template override),
         // then the plugin's static folder (any manual extensions
@@ -217,9 +217,9 @@ class ModernEditorPlugin extends Plugin
      * Scans page templates (.html.twig) available in the active theme
      * and core, and generates an override file for each, saving it in
      * cache. They are regenerated only if missing or if the plugin's
-     * configuration has changed (via a version/hash control file).
+     * configuration (or resolved base blueprint mapping) has changed.
      */
-    private function generateOverrideBlueprints(): void
+    private function generateOverrideBlueprints($types = null): void
     {
         $grav = Grav::instance();
         /** @var \Grav\Common\Filesystem\Locator $locator */
@@ -230,19 +230,35 @@ class ModernEditorPlugin extends Plugin
             @mkdir($targetDir, 0775, true);
         }
 
+        $targetDirReal = str_replace('\\', '/', realpath($targetDir) ?: $targetDir);
+        $pluginBlueprintsDir = $locator->findResource('plugin://' . $this->name . '/blueprints', true, true);
+        $pluginBlueprintsDirReal = $pluginBlueprintsDir ? str_replace('\\', '/', realpath($pluginBlueprintsDir) ?: $pluginBlueprintsDir) : '';
+
         $markdownEnabled = (bool) $this->config->get('plugins.modern-editor.markdown_enabled', true);
         if ($this->config->get('system.pages.markdown.enabled') === false) {
             $markdownEnabled = false;
         }
 
-        // NOTE: the installed local TinyMCE version must be part of this
-        // hash. buildOverrideYaml() bakes the editor_url (which now
-        // includes a "?v=<version>" cache-buster, see getEditorScriptUrl())
-        // directly into the cached YAML file. Without the version here,
-        // updating TinyMCE (e.g. 7.4.0 -> 8.0.0) would not trigger a
-        // regeneration, so pages would keep serving the stale cached
-        // editor_url pointing at the previous version indefinitely.
+        $templates = $this->discoverPageTemplates($locator);
+        $extendsMap = [];
+        foreach ($templates as $templateName) {
+            $extendsMap[$templateName] = $this->resolveBaseBlueprintType(
+                $templateName,
+                $locator,
+                $targetDirReal,
+                $pluginBlueprintsDirReal,
+                $types
+            );
+        }
+
+        // NOTE: the installed local TinyMCE version, schema version, and
+        // resolved @extends map must all be part of this hash.
+        // - Including TinyMCE version prevents stale "?v=" URLs after updates.
+        // - Including schema version + $extendsMap ensures upgrading from
+        //   2.1.8 or adding/removing a theme blueprint regenerates overrides
+        //   automatically (fixing Issue #31 self-referencing @extends).
         $cfgHash = md5(json_encode([
+            'schema' => 2,
             $this->config->get('plugins.modern-editor.height'),
             $this->config->get('plugins.modern-editor.menubar'),
             $this->config->get('plugins.modern-editor.plugins'),
@@ -250,24 +266,103 @@ class ModernEditorPlugin extends Plugin
             $this->config->get('plugins.modern-editor.editor_source'),
             $markdownEnabled,
             $this->getInstalledTinyMCEVersion(),
+            $extendsMap,
         ]));
 
         $hashFile = $targetDir . '/.config-hash';
         $needsRegen = !file_exists($hashFile) || trim((string) @file_get_contents($hashFile)) !== $cfgHash;
-
-        $templates = $this->discoverPageTemplates($locator);
 
         foreach ($templates as $templateName) {
             $targetFile = $targetDir . '/' . $templateName . '.yaml';
             if (!$needsRegen && file_exists($targetFile)) {
                 continue;
             }
-            file_put_contents($targetFile, $this->buildOverrideYaml($templateName));
+            file_put_contents($targetFile, $this->buildOverrideYaml($templateName, $extendsMap[$templateName]));
+        }
+
+        // Remove stale override files for templates that no longer exist
+        $activeFiles = array_flip(array_map(static fn($name) => $name . '.yaml', $templates));
+        $existingFiles = @glob($targetDir . '/*.yaml') ?: [];
+        foreach ($existingFiles as $existingFile) {
+            if (!isset($activeFiles[basename($existingFile)])) {
+                @unlink($existingFile);
+            }
         }
 
         if ($needsRegen) {
             @file_put_contents($hashFile, $cfgHash);
         }
+    }
+
+    /**
+     * Resolves the base blueprint type that a generated override should @extends.
+     * Prevents infinite recursion (Issue #31) when a theme defines a page template
+     * (e.g. templates/post.html.twig) without a matching blueprint (blueprints/post.yaml):
+     * if no base blueprint exists outside Modern Editor's own cache/blueprints folders,
+     * fall back to 'default' (which is what Grav itself falls back to).
+     */
+    private function resolveBaseBlueprintType(
+        string $templateName,
+        $locator,
+        string $targetDirReal,
+        string $pluginBlueprintsDirReal,
+        $types = null
+    ): string {
+        if ($templateName === 'default') {
+            return 'default';
+        }
+
+        $expectedFilename = strtolower($templateName . '.yaml');
+
+        $isExternalBlueprintFile = static function ($pathOrUri) use ($locator, $targetDirReal, $pluginBlueprintsDirReal, $expectedFilename): bool {
+            if (!is_string($pathOrUri) || $pathOrUri === '') {
+                return false;
+            }
+            $resolved = str_contains($pathOrUri, '://')
+                ? $locator->findResource($pathOrUri, true, true)
+                : $pathOrUri;
+            if (!$resolved || !is_file($resolved)) {
+                return false;
+            }
+            if (strtolower(basename($resolved)) !== $expectedFilename) {
+                return false;
+            }
+            $real = str_replace('\\', '/', realpath($resolved) ?: $resolved);
+            if ($targetDirReal !== '' && ($real === $targetDirReal || str_starts_with($real, $targetDirReal . '/'))) {
+                return false;
+            }
+            if ($pluginBlueprintsDirReal !== '' && str_starts_with($real, $pluginBlueprintsDirReal . '/')) {
+                return false;
+            }
+            return true;
+        };
+
+        $searchUris = [
+            "blueprints://pages/{$templateName}.yaml",
+            "theme://blueprints/pages/{$templateName}.yaml",
+            "theme://blueprints/{$templateName}.yaml",
+        ];
+
+        foreach ($searchUris as $uri) {
+            foreach ((array) $locator->findResources($uri) as $candidate) {
+                if ($isExternalBlueprintFile($candidate)) {
+                    return $templateName;
+                }
+            }
+        }
+
+        if ($types !== null && ($types instanceof \ArrayAccess || is_array($types)) && isset($types[$templateName])) {
+            $entries = $types[$templateName];
+            if (is_iterable($entries)) {
+                foreach ($entries as $entry) {
+                    if ($isExternalBlueprintFile($entry)) {
+                        return $templateName;
+                    }
+                }
+            }
+        }
+
+        return 'default';
     }
 
     /*
@@ -323,8 +418,9 @@ class ModernEditorPlugin extends Plugin
     /*
      * Builds the YAML content of a single override file.
      */
-    private function buildOverrideYaml(string $templateName): string
+    private function buildOverrideYaml(string $templateName, string $extendsType = ''): string
     {
+        $extendsType = $extendsType !== '' ? $extendsType : $templateName;
         $height = (int) $this->config->get('plugins.modern-editor.height', 500);
         $menubar = $this->config->get('plugins.modern-editor.menubar', false) ? 'true' : 'false';
 
@@ -356,7 +452,7 @@ class ModernEditorPlugin extends Plugin
 # in Admin Next, or add a manual override in
 # blueprints/pages/{$templateName}.yaml inside this plugin.
 '@extends':
-  type: {$templateName}
+  type: {$extendsType}
   context: blueprints://pages
 
 form:
@@ -2502,6 +2598,8 @@ body[data-theme='dark'] #modern-editor-status-card .modern-editor-inline-error {
 
     /**
      * Callback per normalizzare il sorgente di un singolo iframe YouTube.
+     * Supporta timestamp (t=/start=), parametri HTML-encoded (&amp;) e parametri
+     * di traduzione/lingua specifica (hl, cc_lang_pref, cc_load_policy, tl, tlang, lang).
      */
     public function normalizeSingleIframeSrc(array $matches): string
     {
@@ -2509,24 +2607,113 @@ body[data-theme='dark'] #modern-editor-status-card .modern-editor-inline-error {
         $src    = $matches[2];
         $suffix = $matches[3];
 
-        if (!preg_match('/(?:youtube(?:-nocookie)?\.com\/embed\/|youtu\.be\/)/i', $src)) {
+        $hadHtmlAmp = str_contains($src, '&amp;');
+        $decodedSrc = html_entity_decode($src, ENT_QUOTES, 'UTF-8');
+
+        if (!preg_match('/(?:[a-z0-9-]+\.)?youtube(?:-nocookie)?\.com\/(?:embed|v|shorts|live|watch)|(?:www\.)?youtu\.be\//i', $decodedSrc)) {
             return $matches[0];
         }
 
-        if (preg_match('/[?&#](?:t|start)=([a-zA-Z0-9]+)/i', $src, $tMatch)) {
-            $timeRaw = strtolower($tMatch[1]);
-            $seconds = $this->parseTimeToSeconds($timeRaw);
-            if ($seconds > 0) {
-                $cleanedSrc = preg_replace('/([?&])(?:t|start)=[a-zA-Z0-9]+(&?)/i', '$1', $src);
-                $cleanedSrc = rtrim($cleanedSrc, '?&');
-                $cleanedSrc = str_replace(['?&', '&&'], ['?', '&'], $cleanedSrc);
-                $delim      = (false === strpos($cleanedSrc, '?')) ? '?' : '&';
-                $newSrc     = $cleanedSrc . $delim . 'start=' . $seconds;
-                return $prefix . $newSrc . $suffix;
+        $parts = @parse_url($decodedSrc);
+        if (!is_array($parts)) {
+            return $matches[0];
+        }
+
+        $host = strtolower($parts['host'] ?? '');
+        $path = $parts['path'] ?? '';
+        $query = [];
+        if (!empty($parts['query'])) {
+            parse_str($parts['query'], $query);
+        }
+
+        // Extract video ID if the iframe src is still a watch/youtu.be/shorts/live URL
+        $videoId = '';
+        if (str_contains($host, 'youtu.be')) {
+            if (preg_match('/^\/([a-zA-Z0-9_-]{11})/', $path, $m)) {
+                $videoId = $m[1];
+            }
+        } elseif (!empty($query['v']) && preg_match('/^[a-zA-Z0-9_-]{11}$/', (string) $query['v'])) {
+            $videoId = (string) $query['v'];
+        } elseif (preg_match('/^\/(?:embed|v|shorts|live)\/([a-zA-Z0-9_-]{11})/', $path, $m)) {
+            $videoId = $m[1];
+        }
+
+        if ($videoId === '') {
+            return $matches[0];
+        }
+
+        $changed = false;
+        if (!preg_match('/^\/embed\/' . preg_quote($videoId, '/') . '$/', $path)) {
+            $changed = true;
+        }
+
+        // Parse time parameter from query (t or start) or fragment (#t=)
+        $timeRaw = '';
+        if (isset($query['t']) && $query['t'] !== '') {
+            $timeRaw = (string) $query['t'];
+            unset($query['t']);
+            $changed = true;
+        } elseif (isset($query['start']) && $query['start'] !== '') {
+            $timeRaw = (string) $query['start'];
+            unset($query['start']);
+        }
+
+        if ($timeRaw === '' && !empty($parts['fragment'])) {
+            if (preg_match('/(?:^|&)(?:t|start)=([a-zA-Z0-9]+)/i', $parts['fragment'], $fMatch)) {
+                $timeRaw = $fMatch[1];
+                $changed = true;
             }
         }
 
-        return $matches[0];
+        if ($timeRaw !== '') {
+            $seconds = $this->parseTimeToSeconds(strtolower($timeRaw));
+            if ($seconds > 0) {
+                $query['start'] = (string) $seconds;
+                if ((string) $seconds !== $timeRaw) {
+                    $changed = true;
+                }
+            }
+        }
+
+        // Handle language / translation parameters (tl, tlang, lang -> hl + cc_lang_pref + cc_load_policy)
+        foreach (['tlang', 'tl', 'lang'] as $langKey) {
+            if (!empty($query[$langKey]) && is_string($query[$langKey])) {
+                $langVal = trim($query[$langKey]);
+                if (preg_match('/^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})*$/', $langVal)) {
+                    if (empty($query['hl'])) {
+                        $query['hl'] = $langVal;
+                        $changed = true;
+                    }
+                    if (empty($query['cc_lang_pref'])) {
+                        $query['cc_lang_pref'] = $langVal;
+                        $changed = true;
+                    }
+                    if (!isset($query['cc_load_policy'])) {
+                        $query['cc_load_policy'] = '1';
+                        $changed = true;
+                    }
+                }
+            }
+        }
+
+        // Drop non-embed parameters like v, feature, si if rebuilding embed URL
+        unset($query['v']);
+
+        if (!$changed) {
+            return $matches[0];
+        }
+
+        $embedHost = str_contains($host, 'youtube-nocookie.com') ? 'www.youtube-nocookie.com' : 'www.youtube.com';
+        $newSrc = 'https://' . $embedHost . '/embed/' . $videoId;
+        if (!empty($query)) {
+            $newSrc .= '?' . http_build_query($query, '', '&', PHP_QUERY_RFC3986);
+        }
+
+        if ($hadHtmlAmp) {
+            $newSrc = htmlspecialchars($newSrc, ENT_QUOTES, 'UTF-8');
+        }
+
+        return $prefix . $newSrc . $suffix;
     }
 
     /**
